@@ -1,0 +1,52 @@
+--- a/MobileGlues-cpp/gl/shader.cpp	2026-11-29 11:20:21.479106751 +0000
++++ b/MobileGlues-cpp/gl/shader.cpp	2026-11-29 11:20:21.487414227 +0000
+@@ -16,6 +16,41 @@
+ #include "glsl/glsl_for_es.h"
+ #include "../config/settings.h"
+ #include "FSR1/FSR1.h"
++#include <unistd.h>
++#include <sys/stat.h>
++#include <cstdio>
++
++namespace {
++// Diagnostic: if <MG_DIR>/dump_failed_shaders exists, the GLSL ES source that was
++// actually handed to the driver is written to <MG_DIR>/failed_shaders/ whenever the
++// driver rejects a shader (at most 80 files). The ignoreError "cheat" below hides
++// the failure from the application, so without this the failing text is not
++// recoverable from the log -- shaderInfo only ever holds the most recent shader.
++void mg_dump_failed_shader(GLuint shader, const char* infoLog) {
++    static int dumped = 0;
++    static int enabled = -1;
++    if (enabled < 0) {
++        enabled = (mg_directory_path && access((std::string(mg_directory_path) + "/dump_failed_shaders").c_str(), F_OK) == 0) ? 1 : 0;
++        if (enabled) mkdir((std::string(mg_directory_path) + "/failed_shaders").c_str(), 0755);
++    }
++    if (!enabled || dumped >= 80 || !GLES.glGetShaderSource) return;
++    GLint len = 0;
++    GLES.glGetShaderiv(shader, GL_SHADER_SOURCE_LENGTH, &len);
++    if (len <= 0) return;
++    std::string src(static_cast<size_t>(len), '\0');
++    GLsizei got = 0;
++    GLES.glGetShaderSource(shader, len, &got, &src[0]);
++    src.resize(static_cast<size_t>(got > 0 ? got : 0));
++    const std::string path = std::string(mg_directory_path) + "/failed_shaders/shader_" + std::to_string(shader) + ".glsl";
++    if (FILE* f = fopen(path.c_str(), "w")) {
++        fprintf(f, "// driver log:\n// ");
++        for (const char* c = infoLog; *c; ++c) { fputc(*c, f); if (*c == '\n') fputs("// ", f); }
++        fprintf(f, "\n%s\n", src.c_str());
++        fclose(f);
++        ++dumped;
++    }
++}
++} // namespace
+ 
+ #define DEBUG 0
+ 
+@@ -114,6 +149,7 @@
+         GLchar infoLog[512];
+         GLES.glGetShaderInfoLog(shader, 512, nullptr, infoLog);
+         LOG_W_FORCE("Shader %d compilation failed: \n%s", shader, infoLog)
++        mg_dump_failed_shader(shader, infoLog);
+         LOG_W_FORCE("Now try to cheat.")
+         *params = GL_TRUE;
+     }
