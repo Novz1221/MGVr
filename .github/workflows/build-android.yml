@@ -27,8 +27,22 @@ jobs:
           cmake --build build --target mobileglues -j$(nproc)
           find build -name "libmobileglues.so" -exec ls -la {} \;
 
-      - name: Upload
+      - name: Strip (the build uses -g, so the raw .so is huge)
+        run: |
+          mkdir -p out
+          cp build/libmobileglues.so out/libmobileglues-unstripped.so
+          cp build/libmobileglues.so out/libmobileglues.so
+          $ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-unneeded out/libmobileglues.so
+          ls -la out
+
+      - name: Upload stripped (use this one in the launcher)
         uses: actions/upload-artifact@v4
         with:
           name: libmobileglues-arm64
-          path: build/libmobileglues.so
+          path: out/libmobileglues.so
+
+      - name: Upload unstripped (only for symbolizing crashes)
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmobileglues-arm64-unstripped
+          path: out/libmobileglues-unstripped.so
