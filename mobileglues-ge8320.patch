@@ -1,0 +1,167 @@
+--- a/MobileGlues-cpp/gl/drawing.cpp	2026-11-29 10:29:56.651039280 +0000
++++ b/MobileGlues-cpp/gl/drawing.cpp	2026-11-29 10:29:56.700725005 +0000
+@@ -479,6 +479,96 @@
+     CHECK_GL_ERROR
+ }
+ 
++
++// ---------------------------------------------------------------------------
++// PowerVR Rogue (e.g. GE8320 on MediaTek) workaround for
++// glDrawElementsInstancedBaseVertex.
++//
++// On these devices the vendor GLES driver (libGLESv2_mtk.so) has been seen to
++// SIGSEGV inside that entry point. Where the quirk is active the native call is
++// never made: the index stream is rebased on the CPU (same technique as the
++// glDrawElementsBaseVertex fallback above) and drawn with plain
++// glDrawElementsInstanced.
++//
++// Detection: GL_RENDERER contains "PowerVR". Override with the environment
++// variable MG_AVOID_NATIVE_IBV (1 = force on, 0 = force off).
++// ---------------------------------------------------------------------------
++namespace {
++
++bool mg_quirk_avoid_native_instanced_basevertex() {
++    static const bool v = [] {
++        const char* env = getenv("MG_AVOID_NATIVE_IBV");
++        if (env && env[0]) return env[0] != '0';
++        if (!GLES.glGetString) return false;
++        const GLubyte* r = GLES.glGetString(GL_RENDERER);
++        return r != nullptr && strstr(reinterpret_cast<const char*>(r), "PowerVR") != nullptr;
++    }();
++    return v;
++}
++
++// Draws `count` indices `instancecount` times with `basevertex` applied by
++// rewriting the indices. A draw that cannot be rebased (unreadable index buffer,
++// unknown index type) is dropped rather than drawn at the wrong vertices.
++void mg_draw_elements_instanced_rebased(GLenum mode, GLsizei count, GLenum type, const void* indices,
++                                        GLsizei instancecount, GLint basevertex) {
++    if (count <= 0 || instancecount <= 0) return;
++
++    size_t indexSize;
++    switch (type) {
++    case GL_UNSIGNED_INT:
++        indexSize = sizeof(GLuint);
++        break;
++    case GL_UNSIGNED_SHORT:
++        indexSize = sizeof(GLushort);
++        break;
++    case GL_UNSIGNED_BYTE:
++        indexSize = sizeof(GLubyte);
++        break;
++    default:
++        return;
++    }
++
++    const size_t bytes = static_cast<size_t>(count) * indexSize;
++    const GLuint prevElementBuffer = mg_driver_bound_buffer(GL_ELEMENT_ARRAY_BUFFER);
++    void* tempIndices = basevertex_staging(bytes);
++
++    if (prevElementBuffer != 0) {
++        GLES.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prevElementBuffer);
++        void* srcData = GLES.glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER,
++                                              static_cast<GLintptr>(reinterpret_cast<uintptr_t>(indices)),
++                                              static_cast<GLsizeiptr>(bytes), GL_MAP_READ_BIT);
++        if (!srcData) return;
++        memcpy(tempIndices, srcData, bytes);
++        GLES.glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
++    } else {
++        if (!indices) return;
++        memcpy(tempIndices, indices, bytes);
++    }
++
++    switch (type) {
++    case GL_UNSIGNED_INT:
++        for (GLsizei j = 0; j < count; ++j) ((GLuint*)tempIndices)[j] += basevertex;
++        break;
++    case GL_UNSIGNED_SHORT:
++        for (GLsizei j = 0; j < count; ++j) ((GLushort*)tempIndices)[j] += basevertex;
++        break;
++    case GL_UNSIGNED_BYTE:
++        for (GLsizei j = 0; j < count; ++j) ((GLubyte*)tempIndices)[j] += basevertex;
++        break;
++    }
++
++    basevertex_check_context();
++    if (!g_basevertex_ibo) GLES.glGenBuffers(1, &g_basevertex_ibo);
++    GLES.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_basevertex_ibo);
++    GLES.glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(bytes), tempIndices, GL_STREAM_DRAW);
++
++    GLES.glDrawElementsInstanced(mode, count, type, nullptr, instancecount);
++
++    GLES.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prevElementBuffer);
++}
++
++} // namespace
++
+ void glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const void* indices,
+                                        GLsizei instancecount, GLint basevertex) {
+     LOG()
+@@ -489,13 +579,15 @@
+         mg_draw_elements_restart(mode, count, type, indices, basevertex, instancecount))
+         return;
+     restart_guard_t guard(type);
+-    if (GLES.glDrawElementsInstancedBaseVertex) {
++    const bool avoid_native = mg_quirk_avoid_native_instanced_basevertex();
++    if (GLES.glDrawElementsInstancedBaseVertex && !avoid_native) {
+         GLES.glDrawElementsInstancedBaseVertex(mode, count, type, indices, instancecount, basevertex);
+     } else if (basevertex == 0) {
+         GLES.glDrawElementsInstanced(mode, count, type, indices, instancecount);
+     } else {
+-        DR_WARN_ONCE("glDrawElementsInstancedBaseVertex: no base vertex support on this context, drawing without it");
+-        GLES.glDrawElementsInstanced(mode, count, type, indices, instancecount);
++        // Either the driver has no base vertex support, or the PowerVR quirk is
++        // active. Both are handled by rebasing the indices on the CPU.
++        mg_draw_elements_instanced_rebased(mode, count, type, indices, instancecount, basevertex);
+     }
+     CHECK_GL_ERROR
+ }
+--- a/MobileGlues-cpp/gl/framebuffer.cpp	2026-11-29 10:29:56.652145497 +0000
++++ b/MobileGlues-cpp/gl/framebuffer.cpp	2026-11-29 10:29:56.701192440 +0000
+@@ -13,6 +13,25 @@
+ #include "log.h"
+ #include "../config/settings.h"
+ #include "FSR1/FSR1.h"
++#include <fcntl.h>
++#include <unistd.h>
++#include <cstdio>
++
++// Diagnostic: if the file <MG_DIR>/blit_trace exists, the arguments of the most
++// recent glBlitFramebuffer are written to <MG_DIR>/blit_last.txt *before* the
++// driver call, so they survive a crash inside the driver. Costs one pwrite per
++// blit while enabled and nothing (one cached bool) otherwise.
++namespace {
++int mg_blit_trace_fd() {
++    static int fd = [] {
++        if (!mg_directory_path) return -1;
++        const std::string dir(mg_directory_path);
++        if (access((dir + "/blit_trace").c_str(), F_OK) != 0) return -1;
++        return open((dir + "/blit_last.txt").c_str(), O_WRONLY | O_CREAT, 0644);
++    }();
++    return fd;
++}
++} // namespace
+ 
+ #define DEBUG 0
+ 
+@@ -365,6 +384,20 @@
+                        GLint dstY1, GLbitfield mask, GLenum filter) {
+     LOG()
+     mg_fsr_read_scope_t fsr_read;
++    if (const int tfd = mg_blit_trace_fd(); tfd >= 0) {
++        GLint rfb = 0, dfb = 0;
++        GLES.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
++        GLES.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
++        char line[256];
++        int n = snprintf(line, sizeof(line),
++                         "blit src(%d,%d,%d,%d) dst(%d,%d,%d,%d) mask=0x%x filter=0x%x readFBO=%d drawFBO=%d",
++                         srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, (unsigned)mask, (unsigned)filter,
++                         rfb, dfb);
++        // Fixed-width record so a shorter line never leaves residue of a longer one.
++        for (int i = n; i < 255; ++i) line[i] = ' ';
++        line[255] = '\n';
++        (void)!pwrite(tfd, line, sizeof(line), 0);
++    }
+     GLES.glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
+     CHECK_GL_ERROR
+ }

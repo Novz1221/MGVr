@@ -13,6 +13,25 @@
 #include "log.h"
 #include "../config/settings.h"
 #include "FSR1/FSR1.h"
+#include <fcntl.h>
+#include <unistd.h>
+#include <cstdio>
+
+// Diagnostic: if the file <MG_DIR>/blit_trace exists, the arguments of the most
+// recent glBlitFramebuffer are written to <MG_DIR>/blit_last.txt *before* the
+// driver call, so they survive a crash inside the driver. Costs one pwrite per
+// blit while enabled and nothing (one cached bool) otherwise.
+namespace {
+int mg_blit_trace_fd() {
+    static int fd = [] {
+        if (!mg_directory_path) return -1;
+        const std::string dir(mg_directory_path);
+        if (access((dir + "/blit_trace").c_str(), F_OK) != 0) return -1;
+        return open((dir + "/blit_last.txt").c_str(), O_WRONLY | O_CREAT, 0644);
+    }();
+    return fd;
+}
+} // namespace
 
 #define DEBUG 0
 
@@ -365,6 +384,20 @@ void glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint
                        GLint dstY1, GLbitfield mask, GLenum filter) {
     LOG()
     mg_fsr_read_scope_t fsr_read;
+    if (const int tfd = mg_blit_trace_fd(); tfd >= 0) {
+        GLint rfb = 0, dfb = 0;
+        GLES.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+        GLES.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+        char line[256];
+        int n = snprintf(line, sizeof(line),
+                         "blit src(%d,%d,%d,%d) dst(%d,%d,%d,%d) mask=0x%x filter=0x%x readFBO=%d drawFBO=%d",
+                         srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, (unsigned)mask, (unsigned)filter,
+                         rfb, dfb);
+        // Fixed-width record so a shorter line never leaves residue of a longer one.
+        for (int i = n; i < 255; ++i) line[i] = ' ';
+        line[255] = '\n';
+        (void)!pwrite(tfd, line, sizeof(line), 0);
+    }
     GLES.glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
     CHECK_GL_ERROR
 }

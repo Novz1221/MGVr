@@ -479,6 +479,96 @@ void glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsize
     CHECK_GL_ERROR
 }
 
+
+// ---------------------------------------------------------------------------
+// PowerVR Rogue (e.g. GE8320 on MediaTek) workaround for
+// glDrawElementsInstancedBaseVertex.
+//
+// On these devices the vendor GLES driver (libGLESv2_mtk.so) has been seen to
+// SIGSEGV inside that entry point. Where the quirk is active the native call is
+// never made: the index stream is rebased on the CPU (same technique as the
+// glDrawElementsBaseVertex fallback above) and drawn with plain
+// glDrawElementsInstanced.
+//
+// Detection: GL_RENDERER contains "PowerVR". Override with the environment
+// variable MG_AVOID_NATIVE_IBV (1 = force on, 0 = force off).
+// ---------------------------------------------------------------------------
+namespace {
+
+bool mg_quirk_avoid_native_instanced_basevertex() {
+    static const bool v = [] {
+        const char* env = getenv("MG_AVOID_NATIVE_IBV");
+        if (env && env[0]) return env[0] != '0';
+        if (!GLES.glGetString) return false;
+        const GLubyte* r = GLES.glGetString(GL_RENDERER);
+        return r != nullptr && strstr(reinterpret_cast<const char*>(r), "PowerVR") != nullptr;
+    }();
+    return v;
+}
+
+// Draws `count` indices `instancecount` times with `basevertex` applied by
+// rewriting the indices. A draw that cannot be rebased (unreadable index buffer,
+// unknown index type) is dropped rather than drawn at the wrong vertices.
+void mg_draw_elements_instanced_rebased(GLenum mode, GLsizei count, GLenum type, const void* indices,
+                                        GLsizei instancecount, GLint basevertex) {
+    if (count <= 0 || instancecount <= 0) return;
+
+    size_t indexSize;
+    switch (type) {
+    case GL_UNSIGNED_INT:
+        indexSize = sizeof(GLuint);
+        break;
+    case GL_UNSIGNED_SHORT:
+        indexSize = sizeof(GLushort);
+        break;
+    case GL_UNSIGNED_BYTE:
+        indexSize = sizeof(GLubyte);
+        break;
+    default:
+        return;
+    }
+
+    const size_t bytes = static_cast<size_t>(count) * indexSize;
+    const GLuint prevElementBuffer = mg_driver_bound_buffer(GL_ELEMENT_ARRAY_BUFFER);
+    void* tempIndices = basevertex_staging(bytes);
+
+    if (prevElementBuffer != 0) {
+        GLES.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prevElementBuffer);
+        void* srcData = GLES.glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER,
+                                              static_cast<GLintptr>(reinterpret_cast<uintptr_t>(indices)),
+                                              static_cast<GLsizeiptr>(bytes), GL_MAP_READ_BIT);
+        if (!srcData) return;
+        memcpy(tempIndices, srcData, bytes);
+        GLES.glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+    } else {
+        if (!indices) return;
+        memcpy(tempIndices, indices, bytes);
+    }
+
+    switch (type) {
+    case GL_UNSIGNED_INT:
+        for (GLsizei j = 0; j < count; ++j) ((GLuint*)tempIndices)[j] += basevertex;
+        break;
+    case GL_UNSIGNED_SHORT:
+        for (GLsizei j = 0; j < count; ++j) ((GLushort*)tempIndices)[j] += basevertex;
+        break;
+    case GL_UNSIGNED_BYTE:
+        for (GLsizei j = 0; j < count; ++j) ((GLubyte*)tempIndices)[j] += basevertex;
+        break;
+    }
+
+    basevertex_check_context();
+    if (!g_basevertex_ibo) GLES.glGenBuffers(1, &g_basevertex_ibo);
+    GLES.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_basevertex_ibo);
+    GLES.glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(bytes), tempIndices, GL_STREAM_DRAW);
+
+    GLES.glDrawElementsInstanced(mode, count, type, nullptr, instancecount);
+
+    GLES.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prevElementBuffer);
+}
+
+} // namespace
+
 void glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const void* indices,
                                        GLsizei instancecount, GLint basevertex) {
     LOG()
@@ -489,13 +579,15 @@ void glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, 
         mg_draw_elements_restart(mode, count, type, indices, basevertex, instancecount))
         return;
     restart_guard_t guard(type);
-    if (GLES.glDrawElementsInstancedBaseVertex) {
+    const bool avoid_native = mg_quirk_avoid_native_instanced_basevertex();
+    if (GLES.glDrawElementsInstancedBaseVertex && !avoid_native) {
         GLES.glDrawElementsInstancedBaseVertex(mode, count, type, indices, instancecount, basevertex);
     } else if (basevertex == 0) {
         GLES.glDrawElementsInstanced(mode, count, type, indices, instancecount);
     } else {
-        DR_WARN_ONCE("glDrawElementsInstancedBaseVertex: no base vertex support on this context, drawing without it");
-        GLES.glDrawElementsInstanced(mode, count, type, indices, instancecount);
+        // Either the driver has no base vertex support, or the PowerVR quirk is
+        // active. Both are handled by rebasing the indices on the CPU.
+        mg_draw_elements_instanced_rebased(mode, count, type, indices, instancecount, basevertex);
     }
     CHECK_GL_ERROR
 }
