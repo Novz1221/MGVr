@@ -32,6 +32,7 @@ void init_settings() {
     global_settings.custom_gl_version = {0, 0, 0}; // will go default
     global_settings.fsr1_setting = FSR1_Quality_Preset::Disabled;
     global_settings.hide_mg_env_level = HideMGEnvLevel::Disabled;
+    global_settings.emulate_base_vertex = false;
 
 #else
 
@@ -58,6 +59,7 @@ void init_settings() {
         success ? static_cast<FSR1_Quality_Preset>(config_get_int("fsr1Setting")) : FSR1_Quality_Preset::Disabled;
     HideMGEnvLevel hideMGEnvLevel =
         success ? static_cast<HideMGEnvLevel>(config_get_int("hideMGEnvLevel")) : HideMGEnvLevel::Disabled;
+    bool emulateBaseVertex = success ? (config_get_int("emulateBaseVertex") > 0) : false;
 
     if (customGLVersionInt < 0) {
         customGLVersionInt = 0;
@@ -217,6 +219,7 @@ void init_settings() {
     global_settings.custom_gl_version = customGLVersion;
     global_settings.fsr1_setting = fsr1Setting;
     global_settings.hide_mg_env_level = hideMGEnvLevel;
+    global_settings.emulate_base_vertex = emulateBaseVertex;
 #endif
 
     LOG_V("[MobileGlues] Setting: enableAngle                 = %s",
@@ -242,6 +245,8 @@ void init_settings() {
     LOG_V("[MobileGlues] Setting: fsr1Setting                 = %i", static_cast<int>(global_settings.fsr1_setting))
     LOG_V("[MobileGlues] Setting: hideMGEnvLevel              = %i",
           static_cast<int>(global_settings.hide_mg_env_level))
+    LOG_V("[MobileGlues] Setting: emulateBaseVertex           = %s",
+          global_settings.emulate_base_vertex ? "true" : "false")
 
     GLVersion =
         global_settings.custom_gl_version.isEmpty() ? Version(DEFAULT_GL_VERSION) : global_settings.custom_gl_version;
