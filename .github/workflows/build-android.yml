@@ -34,8 +34,17 @@ jobs:
       - name: Build libmobileglues.so
         run: cmake --build build-android --target mobileglues -j2
 
+      - name: Collect NDK libc++_shared.so
+        run: |
+          mkdir -p ndk-libs/arm64-v8a ndk-libs/armeabi-v7a
+          NDK_SYSROOT="${ANDROID_HOME}/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib"
+          cp "$NDK_SYSROOT/aarch64-linux-android/libc++_shared.so" ndk-libs/arm64-v8a/
+          cp "$NDK_SYSROOT/arm-linux-androideabi/libc++_shared.so" ndk-libs/armeabi-v7a/
+
       - name: Upload library
         uses: actions/upload-artifact@v4
         with:
           name: MobileGlues-Android-arm64-v8a
-          path: build-android/libmobileglues.so
+          path: |
+            build-android/libmobileglues.so
+            ndk-libs/**
