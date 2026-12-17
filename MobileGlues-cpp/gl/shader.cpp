@@ -104,15 +104,17 @@ static std::string fix_renderpearl_oit_outputs(std::string src) {
 // MobileGlues ESSL directly, so the source-level rewrite above never sees it.
 // At this point the OIT macros are already resolved to numbers.
 static std::string fix_renderpearl_oit_essl(std::string src) {
-    if (src.find("coeff[attachmentIndex]") == std::string::npos &&
-        src.find("coeff [attachmentIndex]") == std::string::npos)
+    if (src.find("[attachmentIndex]") == std::string::npos &&
+        src.find("[ attachmentIndex ]") == std::string::npos)
         return src;
 
-    // The out array is the only place the attachment count appears as a literal
-    // we can rely on; fall back to a generous bound otherwise.
-    static const std::regex decl(R"(layout\s*\(\s*location\s*=\s*0\s*\)\s*out\s+(?:highp\s+)?vec4\s+coeff\s*\[\s*(\d+|[A-Za-z_][A-Za-z_0-9]*)\s*\]\s*;)");
+    // SPIRV-Cross renames the MC output array (`coeff`) to something like
+    // `fragData` / `_out_var...`, so match *any* vec4 output array at location 0.
+    static const std::regex decl(
+        R"(layout\s*\(\s*location\s*=\s*0\s*\)\s*out\s+(?:(?:highp|mediump|lowp)\s+)?vec4\s+([A-Za-z_][A-Za-z_0-9]*)\s*\[[^]]*\]\s*;)");
     std::smatch m;
     if (!std::regex_search(src, m, decl)) return src;
+    const std::string oldName = m[1].str();
 
     std::string outputs;
     for (int a = 0; a < 8; ++a) {
@@ -127,11 +129,12 @@ static std::string fix_renderpearl_oit_essl(std::string src) {
     outputs += "}\n";
     src = std::regex_replace(src, decl, outputs);
 
+    // Any element write through the loop variable is redirected to the helper.
     static const std::regex write(
-        R"(coeff\s*\[\s*attachmentIndex\s*\]\s*\[\s*i\s*\]\s*=\s*([^;]+);)");
+        R"([A-Za-z_][A-Za-z_0-9]*\s*\[\s*attachmentIndex\s*\]\s*\[\s*i\s*\]\s*=\s*([^;]+);)");
     src = std::regex_replace(src, write, "mgOitWrite(attachmentIndex, i, $1);");
 
-    LOG_W_FORCE("RenderPearl OIT ESSL output array rewritten into scalar outputs")
+    LOG_W_FORCE("RenderPearl OIT output array '%s' rewritten into scalar outputs", oldName.c_str())
     return src;
 }
 
@@ -163,6 +166,8 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, c
     // MC 26.3's OIT output array has to become scalar outputs before ESSL
     // translation; GLES 3.2 rejects the dynamic element index SPIRV-Cross emits.
     glsl_src = fix_renderpearl_oit_outputs(std::move(glsl_src));
+    if (glsl_src.find("attachmentIndex") != std::string::npos)
+        LOG_W_FORCE("[MG-OIT] raw shader:\n%s", glsl_src.c_str());
 
     bool is_sampler_buffer_emulated = hardware->emulate_texture_buffer && check_if_sampler_buffer_used(glsl_src);
 
@@ -193,6 +198,8 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, c
     }
     // Applies to both paths: MC 26.3 may hand us already-translated ESSL.
     essl_src = fix_renderpearl_oit_essl(std::move(essl_src));
+    if (essl_src.find("attachmentIndex") != std::string::npos)
+        LOG_W_FORCE("[MG-OIT] final shader:\n%s", essl_src.c_str());
     if (!essl_src.empty()) {
         shaderInfo.id = shader;
         shaderInfo.converted = essl_src;
