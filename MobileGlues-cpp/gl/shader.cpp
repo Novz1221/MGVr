@@ -99,6 +99,42 @@ static std::string fix_renderpearl_oit_outputs(std::string src) {
     return src;
 }
 
+// Same problem, applied to the final ESSL that actually goes to the driver.
+// MC 26.3 can translate its own shaders (shaderc/SPIRV-Cross via LWJGL) and hand
+// MobileGlues ESSL directly, so the source-level rewrite above never sees it.
+// At this point the OIT macros are already resolved to numbers.
+static std::string fix_renderpearl_oit_essl(std::string src) {
+    if (src.find("coeff[attachmentIndex]") == std::string::npos &&
+        src.find("coeff [attachmentIndex]") == std::string::npos)
+        return src;
+
+    // The out array is the only place the attachment count appears as a literal
+    // we can rely on; fall back to a generous bound otherwise.
+    static const std::regex decl(R"(layout\s*\(\s*location\s*=\s*0\s*\)\s*out\s+(?:highp\s+)?vec4\s+coeff\s*\[\s*(\d+|[A-Za-z_][A-Za-z_0-9]*)\s*\]\s*;)");
+    std::smatch m;
+    if (!std::regex_search(src, m, decl)) return src;
+
+    std::string outputs;
+    for (int a = 0; a < 8; ++a) {
+        outputs += "layout(location = " + std::to_string(a) + ") out highp vec4 mgOitCoeff" +
+                   std::to_string(a) + ";\n";
+    }
+    outputs += "void mgOitWrite(int idx, int i, float v) {\n";
+    for (int a = 0; a < 8; ++a) {
+        outputs += (a == 0 ? "    " : "    else ") + std::string("if (idx == ") + std::to_string(a) +
+                   ") mgOitCoeff" + std::to_string(a) + "[i] = v;\n";
+    }
+    outputs += "}\n";
+    src = std::regex_replace(src, decl, outputs);
+
+    static const std::regex write(
+        R"(coeff\s*\[\s*attachmentIndex\s*\]\s*\[\s*i\s*\]\s*=\s*([^;]+);)");
+    src = std::regex_replace(src, write, "mgOitWrite(attachmentIndex, i, $1);");
+
+    LOG_W_FORCE("RenderPearl OIT ESSL output array rewritten into scalar outputs")
+    return src;
+}
+
 void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, const GLint* length) {
     LOG()
     shaderInfo.id = 0;
@@ -155,6 +191,8 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, c
         }
         LOG_D("\n[INFO] [Shader] Converted Shader source: \n%s", essl_src.c_str())
     }
+    // Applies to both paths: MC 26.3 may hand us already-translated ESSL.
+    essl_src = fix_renderpearl_oit_essl(std::move(essl_src));
     if (!essl_src.empty()) {
         shaderInfo.id = shader;
         shaderInfo.converted = essl_src;
