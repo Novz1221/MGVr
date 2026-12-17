@@ -6,6 +6,7 @@
 // End of Source File Header
 
 #include <cctype>
+#include <regex>
 #include "shader.h"
 
 #include <GL/gl.h>
@@ -55,6 +56,49 @@ bool check_if_sampler_buffer_used(std::string str) {
     return str.find("samplerBuffer") != std::string::npos;
 }
 
+// Minecraft 26.3 (RenderPearl) declares its order-independent-transparency
+// attachments as an output array and writes it with a loop variable:
+//
+//   layout(location = 0) out vec4 coeff[OIT_COEFF_ATTACHMENT_COUNT];
+//   for (int attachmentIndex = 0; ... ) coeff[attachmentIndex][i] = ...;
+//
+// Desktop GLSL accepts that, but GLES 3.2 does not allow a non-constant index
+// into an output array, and SPIRV-Cross carries the dynamic index into its ESSL
+// output. Replace the array with scalar outputs and unroll the writes before
+// translation. The per-attachment guards are preprocessor conditions, so this
+// works without knowing the value of OIT_COEFF_ATTACHMENT_COUNT here.
+static std::string fix_renderpearl_oit_outputs(std::string src) {
+    if (src.find("coeff[attachmentIndex]") == std::string::npos) return src;
+
+    static const std::regex decl(R"(layout\s*\(\s*location\s*=\s*0\s*\)\s*out\s+(?:highp\s+)?vec4\s+coeff\s*\[[^]]*\]\s*;)");
+    if (!std::regex_search(src, decl)) return src;
+
+    std::string outputs;
+    for (int a = 0; a < 8; ++a) {
+        outputs += "layout(location = " + std::to_string(a) + ") out highp vec4 mgOitCoeff" +
+                   std::to_string(a) + ";\n";
+    }
+    src = std::regex_replace(src, decl, outputs);
+
+    std::string writes;
+    for (int a = 0; a < 8; ++a) {
+        writes += "#if OIT_COEFF_ATTACHMENT_COUNT > " + std::to_string(a) + "\n";
+        writes += "    mgOitCoeff" + std::to_string(a) + " = vec4(";
+        for (int i = 0; i < 4; ++i) {
+            if (i) writes += ", ";
+            writes += "coefficients[" + std::to_string(a * 4 + i) + "]";
+        }
+        writes += ");\n#endif\n";
+    }
+    static const std::regex wholeLoop(
+        R"(for\s*\(\s*int\s+attachmentIndex\s*=\s*0\s*;\s*attachmentIndex\s*<\s*OIT_COEFF_ATTACHMENT_COUNT\s*;\s*attachmentIndex\s*\+\+\s*\)\s*\{\s*for\s*\(\s*int\s+i\s*=\s*0\s*;\s*i\s*<\s*4\s*;\s*i\s*\+\+\s*\)\s*\{\s*coeff\s*\[\s*attachmentIndex\s*\]\s*\[\s*i\s*\]\s*=\s*coefficients\s*\[\s*attachmentIndex\s*\*\s*4\s*\+\s*i\s*\]\s*;\s*\}\s*\})");
+    if (!std::regex_search(src, wholeLoop)) return src;
+    src = std::regex_replace(src, wholeLoop, writes);
+
+    LOG_W_FORCE("RenderPearl OIT output array rewritten into scalar outputs")
+    return src;
+}
+
 void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, const GLint* length) {
     LOG()
     shaderInfo.id = 0;
@@ -79,6 +123,10 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, c
             glsl_src += string[i];
         }
     }
+
+    // MC 26.3's OIT output array has to become scalar outputs before ESSL
+    // translation; GLES 3.2 rejects the dynamic element index SPIRV-Cross emits.
+    glsl_src = fix_renderpearl_oit_outputs(std::move(glsl_src));
 
     bool is_sampler_buffer_emulated = hardware->emulate_texture_buffer && check_if_sampler_buffer_used(glsl_src);
 
