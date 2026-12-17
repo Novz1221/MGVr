@@ -68,6 +68,14 @@ bool check_if_sampler_buffer_used(std::string str) {
 // translation. The per-attachment guards are preprocessor conditions, so this
 // works without knowing the value of OIT_COEFF_ATTACHMENT_COUNT here.
 static std::string fix_renderpearl_oit_outputs(std::string src) {
+    // The final-ESSL pass below is the one that sees MC 26.3's shaders: they are
+    // already translated by the game (shaderc/SPIRV-Cross) and handed to us as
+    // ESSL. Leaving this source-level pass inert avoids rewriting a declaration
+    // whose write loop we cannot match (different temporary names).
+    return src;
+}
+#if 0
+static std::string fix_renderpearl_oit_outputs_old(std::string src) {
     if (src.find("coeff[attachmentIndex]") == std::string::npos) return src;
 
     static const std::regex decl(R"(layout\s*\(\s*location\s*=\s*0\s*\)\s*out\s+(?:highp\s+)?vec4\s+coeff\s*\[[^]]*\]\s*;)");
@@ -98,6 +106,7 @@ static std::string fix_renderpearl_oit_outputs(std::string src) {
     LOG_W_FORCE("RenderPearl OIT output array rewritten into scalar outputs")
     return src;
 }
+#endif
 
 // Same problem, applied to the final ESSL that actually goes to the driver.
 // MC 26.3 can translate its own shaders (shaderc/SPIRV-Cross via LWJGL) and hand
@@ -130,9 +139,11 @@ static std::string fix_renderpearl_oit_essl(std::string src) {
     src = std::regex_replace(src, decl, outputs);
 
     // Any element write through the loop variable is redirected to the helper.
+    // The inner loop counter is compiler-generated (`i_1`, `i_2`, ...) and is not
+    // necessarily `i`, so capture whatever name is used.
     static const std::regex write(
-        R"([A-Za-z_][A-Za-z_0-9]*\s*\[\s*attachmentIndex\s*\]\s*\[\s*i\s*\]\s*=\s*([^;]+);)");
-    src = std::regex_replace(src, write, "mgOitWrite(attachmentIndex, i, $1);");
+        R"([A-Za-z_][A-Za-z_0-9]*\s*\[\s*attachmentIndex\s*\]\s*\[\s*([A-Za-z_][A-Za-z_0-9]*)\s*\]\s*=\s*([^;]+);)");
+    src = std::regex_replace(src, write, "mgOitWrite(attachmentIndex, $1, $2);");
 
     LOG_W_FORCE("RenderPearl OIT output array '%s' rewritten into scalar outputs", oldName.c_str())
     return src;
