@@ -215,11 +215,6 @@ struct global_settings_t {
     Version custom_gl_version;
     FSR1_Quality_Preset fsr1_setting;
     HideMGEnvLevel hide_mg_env_level;
-    // Opt-in: never hand a base vertex to the host GLES driver. The index stream
-    // is rebased into a scratch element buffer instead. Needed on drivers whose
-    // base-vertex entry points dereference invalid state (seen on PowerVR Rogue
-    // MTK builds). Off by default; the native entry point stays the fast path.
-    bool emulate_base_vertex;
 };
 
 extern global_settings_t global_settings;
