@@ -132,10 +132,17 @@ static std::string fix_renderpearl_oit_essl(std::string src) {
         outputs += "layout(location = " + std::to_string(a) + ") out highp vec4 mgOitCoeff" +
                    std::to_string(a) + ";\n";
     }
+    // Fully unroll both indices: GLES is strict about non-constant component
+    // indices on outputs, so never index the vec4 with a runtime value.
     outputs += "void mgOitWrite(int idx, int i, float v) {\n";
+    bool first = true;
     for (int a = 0; a < count; ++a) {
-        outputs += (a == 0 ? "    " : "    else ") + std::string("if (idx == ") + std::to_string(a) +
-                   ") mgOitCoeff" + std::to_string(a) + "[i] = v;\n";
+        for (int c = 0; c < 4; ++c) {
+            outputs += (first ? "    " : "    else ") + std::string("if (idx == ") + std::to_string(a) +
+                       " && i == " + std::to_string(c) + ") mgOitCoeff" + std::to_string(a) + "[" +
+                       std::to_string(c) + "] = v;\n";
+            first = false;
+        }
     }
     outputs += "}\n";
     src = std::regex_replace(src, decl, outputs);
@@ -145,9 +152,13 @@ static std::string fix_renderpearl_oit_essl(std::string src) {
     // necessarily `i`, so capture whatever name is used.
     static const std::regex write(
         R"([A-Za-z_][A-Za-z_0-9]*\s*\[\s*attachmentIndex\s*\]\s*\[\s*([A-Za-z_][A-Za-z_0-9]*)\s*\]\s*=\s*([^;]+);)");
+    std::smatch wm;
+    const bool hadWrite = std::regex_search(src, wm, write);
+    const std::string sample = hadWrite ? wm[0].str().substr(0, 100) : std::string();
     src = std::regex_replace(src, write, "mgOitWrite(attachmentIndex, $1, $2);");
 
-    LOG_W_FORCE("RenderPearl OIT output array '%s[%d]' rewritten into scalar outputs", oldName.c_str(), count)
+    LOG_W_FORCE("[MG-OIT] rewrote '%s[%d]' write=%d sample='%s'", oldName.c_str(), count, hadWrite ? 1 : 0,
+                sample.c_str())
     return src;
 }
 
@@ -180,7 +191,7 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, c
     // translation; GLES 3.2 rejects the dynamic element index SPIRV-Cross emits.
     glsl_src = fix_renderpearl_oit_outputs(std::move(glsl_src));
     if (glsl_src.find("attachmentIndex") != std::string::npos)
-        LOG_W_FORCE("[MG-OIT] raw shader:\n%s", glsl_src.c_str());
+        LOG_W_FORCE("[MG-OIT] raw shader has attachmentIndex, %zu bytes", glsl_src.size());
 
     bool is_sampler_buffer_emulated = hardware->emulate_texture_buffer && check_if_sampler_buffer_used(glsl_src);
 
@@ -212,7 +223,7 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, c
     // Applies to both paths: MC 26.3 may hand us already-translated ESSL.
     essl_src = fix_renderpearl_oit_essl(std::move(essl_src));
     if (essl_src.find("attachmentIndex") != std::string::npos)
-        LOG_W_FORCE("[MG-OIT] final shader:\n%s", essl_src.c_str());
+        LOG_W_FORCE("[MG-OIT] final still has attachmentIndex, %zu bytes", essl_src.size());
     if (!essl_src.empty()) {
         shaderInfo.id = shader;
         shaderInfo.converted = essl_src;
