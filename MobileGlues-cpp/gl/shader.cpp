@@ -120,18 +120,20 @@ static std::string fix_renderpearl_oit_essl(std::string src) {
     // SPIRV-Cross renames the MC output array (`coeff`) to something like
     // `fragData` / `_out_var...`, so match *any* vec4 output array at location 0.
     static const std::regex decl(
-        R"(layout\s*\(\s*location\s*=\s*0\s*\)\s*out\s+(?:(?:highp|mediump|lowp)\s+)?vec4\s+([A-Za-z_][A-Za-z_0-9]*)\s*\[[^]]*\]\s*;)");
+        R"(layout\s*\(\s*location\s*=\s*0\s*\)\s*out\s+(?:(?:highp|mediump|lowp)\s+)?vec4\s+([A-Za-z_][A-Za-z_0-9]*)\s*\[\s*(\d+)\s*\]\s*;)");
     std::smatch m;
     if (!std::regex_search(src, m, decl)) return src;
     const std::string oldName = m[1].str();
+    int count = std::stoi(m[2].str());
+    if (count <= 0 || count > 8) count = 8;
 
     std::string outputs;
-    for (int a = 0; a < 8; ++a) {
+    for (int a = 0; a < count; ++a) {
         outputs += "layout(location = " + std::to_string(a) + ") out highp vec4 mgOitCoeff" +
                    std::to_string(a) + ";\n";
     }
     outputs += "void mgOitWrite(int idx, int i, float v) {\n";
-    for (int a = 0; a < 8; ++a) {
+    for (int a = 0; a < count; ++a) {
         outputs += (a == 0 ? "    " : "    else ") + std::string("if (idx == ") + std::to_string(a) +
                    ") mgOitCoeff" + std::to_string(a) + "[i] = v;\n";
     }
@@ -145,7 +147,7 @@ static std::string fix_renderpearl_oit_essl(std::string src) {
         R"([A-Za-z_][A-Za-z_0-9]*\s*\[\s*attachmentIndex\s*\]\s*\[\s*([A-Za-z_][A-Za-z_0-9]*)\s*\]\s*=\s*([^;]+);)");
     src = std::regex_replace(src, write, "mgOitWrite(attachmentIndex, $1, $2);");
 
-    LOG_W_FORCE("RenderPearl OIT output array '%s' rewritten into scalar outputs", oldName.c_str())
+    LOG_W_FORCE("RenderPearl OIT output array '%s[%d]' rewritten into scalar outputs", oldName.c_str(), count)
     return src;
 }
 
